@@ -1,38 +1,84 @@
 name: AI Comment Server
+
 on:
-  workflow_dispatch:
-    inputs:
-      client_repo:
-        description: "Client repository (owner/repo)"
-        required: true
-        type: string
-      issue_number:
-        description: "Issue number to respond to"
-        required: true
-        type: string
-      comment_body:
-        description: "The user's comment/question"
-        required: true
-        type: string
-      commenter:
-        description: "GitHub username of the commenter"
-        required: true
-        type: string
-      page_url:
-        description: "URL of the page being discussed"
-        required: true
-        type: string
+  repository_dispatch:
+    types: [ai_comment_request]
+
+permissions:
+  contents: read
 
 jobs:
   process-comment:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    
+    permissions:
+      contents: read
+      issues: write
+      actions: write
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        timeout-minutes: 2
+
+      - name: Validate HMAC Signature
+        id: validate-signature
+        timeout-minutes: 1
+        env:
+          PAYLOAD: ${{ toJson(github.event.client_payload) }}
+          SIGNATURE: ${{ github.event.client_payload.signature }}
+          SECRET: ${{ secrets.DISPATCH_SECRET }}
+        run: |
+          echo "=== Signature Validation ==="
+          echo "Event: ${{ github.event_name }}"
+          echo "Timestamp: $(echo $PAYLOAD | jq -r '.timestamp')"
+          
+          # Run validation script
+          if node .github/scripts/validate-signature.js; then
+            echo "✓ Signature validation successful"
+            echo "valid=true" >> $GITHUB_OUTPUT
+          else
+            echo "✗ Signature validation failed"
+            exit 1
+          fi
+
+      - name: Validate Inputs
+        id: validate-inputs
+        uses: actions/github-script@v7
+        timeout-minutes: 1
+        env:
+          PAYLOAD: ${{ toJson(github.event.client_payload) }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { validateAllInputs } = require('./.github/scripts/validate-inputs.js');
+            
+            console.log('=== Input Validation ===');
+            
+            const payload = JSON.parse(process.env.PAYLOAD);
+            const result = validateAllInputs(payload);
+            
+            if (!result.valid) {
+              console.error('✗ Input validation failed:');
+              result.errors.forEach(error => console.error(`  - ${error}`));
+              core.setFailed(`Input validation failed: ${result.errors.join('; ')}`);
+              return;
+            }
+            
+            console.log('✓ All inputs valid');
+            
+            // Output sanitized values
+            core.setOutput('client_repo', result.sanitized.client_repo);
+            core.setOutput('issue_number', result.sanitized.issue_number.toString());
+            core.setOutput('commenter', result.sanitized.commenter);
+            core.setOutput('page_url', result.sanitized.page_url);
+            core.setOutput('comment_body', result.sanitized.comment_body);
 
       - name: Generate GitHub App token
         id: generate-token
         uses: actions/create-github-app-token@v1
+        timeout-minutes: 1
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -44,33 +90,57 @@ jobs:
       - name: Generate token for allowlist repo
         id: generate-allowlist-token
         uses: actions/create-github-app-token@v1
+        timeout-minutes: 1
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: Owen-Liuyuxuan
 
-      - name: Fetch allowlist and check permission
+      - name: Check allowlist and permissions
         id: check-permission
         uses: actions/github-script@v7
+        timeout-minutes: 2
         env:
           ALLOWLIST_REPO: ${{ secrets.ALLOWLIST_REPO }}
-          COMMENTER: ${{ inputs.commenter }}
+          COMMENTER: ${{ steps.validate-inputs.outputs.commenter }}
         with:
           github-token: ${{ steps.generate-allowlist-token.outputs.token }}
           script: |
-            const [owner, repo] = process.env.ALLOWLIST_REPO.split('/');
             const commenter = process.env.COMMENTER;
+            
+            console.log('=== Permission Check ===');
+            console.log('Checking permissions for:', commenter);
+            
+            // Validate ALLOWLIST_REPO format
+            const allowlistRepo = process.env.ALLOWLIST_REPO;
+            if (!allowlistRepo || !allowlistRepo.includes('/')) {
+              core.setOutput('is_allowed', 'false');
+              core.setOutput('contact_message', 'System configuration error. Please contact the administrator.');
+              console.error('Invalid ALLOWLIST_REPO configuration');
+              return;
+            }
+            
+            const [owner, repo] = allowlistRepo.split('/');
+            
             try {
               const { data: fileContent } = await github.rest.repos.getContent({
                 owner: owner,
                 repo: repo,
                 path: 'allowed_users.json'
               });
+              
               const content = Buffer.from(fileContent.content, 'base64').toString('utf8');
               const allowlist = JSON.parse(content);
+              
+              if (!Array.isArray(allowlist.allowed_users)) {
+                throw new Error('Invalid allowlist format: allowed_users must be an array');
+              }
+              
               const isAllowed = allowlist.allowed_users.includes(commenter);
+              
               core.setOutput('is_allowed', isAllowed.toString());
               core.setOutput('contact_message', allowlist.contact_message || 'Please contact the repository owner for access.');
+              
               console.log(`User ${commenter} is ${isAllowed ? 'ALLOWED' : 'NOT ALLOWED'}`);
             } catch (error) {
               console.error('Error fetching allowlist:', error.message);
@@ -81,10 +151,11 @@ jobs:
       - name: Post rejection if not allowed
         if: steps.check-permission.outputs.is_allowed == 'false'
         uses: actions/github-script@v7
+        timeout-minutes: 1
         env:
-          CLIENT_REPO: ${{ inputs.client_repo }}
-          ISSUE_NUMBER: ${{ inputs.issue_number }}
-          COMMENTER: ${{ inputs.commenter }}
+          CLIENT_REPO: ${{ steps.validate-inputs.outputs.client_repo }}
+          ISSUE_NUMBER: ${{ steps.validate-inputs.outputs.issue_number }}
+          COMMENTER: ${{ steps.validate-inputs.outputs.commenter }}
           CONTACT_MESSAGE: ${{ steps.check-permission.outputs.contact_message }}
         with:
           github-token: ${{ steps.generate-token.outputs.token }}
@@ -93,43 +164,61 @@ jobs:
             const issueNumber = parseInt(process.env.ISSUE_NUMBER);
             const commenter = process.env.COMMENTER;
             const contactMessage = process.env.CONTACT_MESSAGE;
-            await github.rest.issues.createComment({
-              owner: owner,
-              repo: repo,
-              issue_number: issueNumber,
-              body: `@${commenter} Sorry, you don't have permission to use Paper Helper AI. ${contactMessage}`
-            });
+            
+            try {
+              await github.rest.issues.createComment({
+                owner: owner,
+                repo: repo,
+                issue_number: issueNumber,
+                body: `@${commenter} Sorry, you don't have permission to use Paper Helper AI.\n\n${contactMessage}`
+              });
+              console.log('Posted rejection message');
+            } catch (error) {
+              console.error('Failed to post rejection message:', error.message);
+            }
 
       - name: Set up Python
         if: steps.check-permission.outputs.is_allowed == 'true'
         uses: actions/setup-python@v5
+        timeout-minutes: 3
         with:
           python-version: "3.11"
 
       - name: Install uv
         if: steps.check-permission.outputs.is_allowed == 'true'
+        timeout-minutes: 2
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
       - name: Process comment with Gemini
         if: steps.check-permission.outputs.is_allowed == 'true'
+        id: process-comment
+        timeout-minutes: 5
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          PAGE_URL: ${{ inputs.page_url }}
-          COMMENT_BODY: ${{ inputs.comment_body }}
-          COMMENTER: ${{ inputs.commenter }}
+          PAGE_URL: ${{ steps.validate-inputs.outputs.page_url }}
+          COMMENT_BODY: ${{ steps.validate-inputs.outputs.comment_body }}
+          COMMENTER: ${{ steps.validate-inputs.outputs.commenter }}
         run: |
           export PYTHONPATH=$PYTHONPATH:$(pwd)/src
-          uv run src/main.py
+          if uv run src/main.py; then
+            echo "success=true" >> $GITHUB_OUTPUT
+          else
+            echo "success=false" >> $GITHUB_OUTPUT
+            echo "AI processing failed" > response.md
+          fi
+        continue-on-error: true
 
       - name: Post AI response
         if: steps.check-permission.outputs.is_allowed == 'true'
         uses: actions/github-script@v7
+        timeout-minutes: 2
         env:
-          CLIENT_REPO: ${{ inputs.client_repo }}
-          ISSUE_NUMBER: ${{ inputs.issue_number }}
-          COMMENTER: ${{ inputs.commenter }}
+          CLIENT_REPO: ${{ steps.validate-inputs.outputs.client_repo }}
+          ISSUE_NUMBER: ${{ steps.validate-inputs.outputs.issue_number }}
+          COMMENTER: ${{ steps.validate-inputs.outputs.commenter }}
+          PROCESS_SUCCESS: ${{ steps.process-comment.outputs.success }}
         with:
           github-token: ${{ steps.generate-token.outputs.token }}
           script: |
@@ -137,15 +226,69 @@ jobs:
             const [owner, repo] = process.env.CLIENT_REPO.split('/');
             const issueNumber = parseInt(process.env.ISSUE_NUMBER);
             const commenter = process.env.COMMENTER;
+            const processSuccess = process.env.PROCESS_SUCCESS === 'true';
+            
             let response;
             try {
               response = fs.readFileSync('response.md', 'utf8');
+              
+              // Validate response is not empty
+              if (!response || response.trim().length === 0) {
+                response = 'Sorry, an error occurred while processing your request. Please try again later.';
+              }
+              
+              // Limit response length
+              if (response.length > 65000) {
+                response = response.substring(0, 65000) + '\n\n[Response truncated due to length]';
+              }
             } catch (error) {
+              console.error('Failed to read response.md:', error.message);
               response = 'Sorry, an error occurred while processing your request. Please try again later.';
             }
-            await github.rest.issues.createComment({
-              owner: owner,
-              repo: repo,
-              issue_number: issueNumber,
-              body: `@${commenter} **Paper Helper AI Response**\n\n${response}\n\n---\n*Powered by Gemini | [View source](https://github.com/Owen-Liuyuxuan/paper-helper-server)*`
-            });
+            
+            try {
+              await github.rest.issues.createComment({
+                owner: owner,
+                repo: repo,
+                issue_number: issueNumber,
+                body: `@${commenter} **Paper Helper AI Response**\n\n${response}\n\n---\n*Powered by Gemini | [View source](https://github.com/Owen-Liuyuxuan/paper-helper-server)*`
+              });
+              console.log('✓ Posted AI response successfully');
+            } catch (error) {
+              console.error('✗ Failed to post response:', error.message);
+              core.setFailed(`Failed to post response: ${error.message}`);
+            }
+
+      - name: Handle workflow failure
+        if: failure()
+        uses: actions/github-script@v7
+        timeout-minutes: 1
+        env:
+          CLIENT_REPO: ${{ steps.validate-inputs.outputs.client_repo || 'unknown/unknown' }}
+          ISSUE_NUMBER: ${{ steps.validate-inputs.outputs.issue_number || '0' }}
+          COMMENTER: ${{ steps.validate-inputs.outputs.commenter || 'unknown' }}
+        with:
+          github-token: ${{ steps.generate-token.outputs.token }}
+          script: |
+            const clientRepo = process.env.CLIENT_REPO;
+            const issueNumber = parseInt(process.env.ISSUE_NUMBER);
+            const commenter = process.env.COMMENTER;
+            
+            // Only post error if we have valid inputs
+            if (clientRepo === 'unknown/unknown' || issueNumber === 0) {
+              console.log('Skipping error notification - invalid inputs');
+              return;
+            }
+            
+            try {
+              const [owner, repo] = clientRepo.split('/');
+              await github.rest.issues.createComment({
+                owner: owner,
+                repo: repo,
+                issue_number: issueNumber,
+                body: `@${commenter} Paper Helper encountered an error processing your request. Please try again later or contact the administrator if the problem persists.`
+              });
+              console.log('Posted error notification');
+            } catch (error) {
+              console.error('Failed to post error notification:', error.message);
+            }
